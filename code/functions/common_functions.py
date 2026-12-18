@@ -1914,4 +1914,24 @@ def run_lap_from_prefix(mode, lap, prefix, connectivity_CA3_CA3, connectivity_CA
         list(prefix["error_list"]), list(prefix["PS_list"]), prefix["step_error"].copy(), verbose)
 
     return dict(error_list=np.array(error_list), PS_list=np.array(PS_list), **result_state)
+
+
+def run_full_lap(mode, lap, initial_seed, state, connectivity_CA3_CA3, connectivity_CA3_CA1,
+                  CA3_place_fields, MI_vector, feature_speed, verbose=False):
+    """
+    Simulate a whole lap from `state` under the given (speed, MI) scaling,
+    seeded exactly like run_online.py (lap seed = 1e6*lap + initial_seed).
+    Used for the laps after the branching lap in multi-lap factorial runs.
+    Returns the same fields as `run_lap_from_prefix`.
+    """
+    (_, _, _, exploration_actions, start, num_features, *_ ) = _task_imports(mode)
+
+    seed = int(1e6*lap + initial_seed)
+    np.random.seed(seed); pyrandom.seed(seed)
+    result_state, seed, position, error_list, PS_list, step_error = run_lap_steps(
+        mode, lap, seed, start, state, connectivity_CA3_CA3, connectivity_CA3_CA1,
+        CA3_place_fields, MI_vector, feature_speed, 0, exploration_actions.shape[1],
+        [], [], np.zeros(num_features), verbose)
+
+    return dict(error_list=np.array(error_list), PS_list=np.array(PS_list), **result_state)
     

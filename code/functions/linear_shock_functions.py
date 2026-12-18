@@ -31,6 +31,7 @@ Summary of attribution per function (in file order):
   load_tuning_curves          — [REVISED] adapted to call this module's get_tuning_curve.
   analyse_replay              — [REVISED] adapted from Ecker et al.'s replay detection;
                                  now handles 2-D tuning curves.
+  detect_forward_rollouts     — [NEW] detect forward roll-outs in on-site offline CA3 activity;
   sample_place_cells          — [REVISED] extended from 1-D to 2-D; partitions
                                  neurons between the row/column track segments.
   generate_place_field        — [NEW] thin wrapper around sample_place_cells
@@ -184,6 +185,45 @@ def analyse_replay_type(spk_time, spk_neurons, rate, target_trajectory=[[3,4,5,6
 
     return detected_per_type
 
+def detect_forward_rollouts(spike_t_ms, spike_nids, rate_arr,
+                            start_states=(4, 5), end_state=8,
+                            thresh_factor=0.5, min_burst_ms=50,
+                            min_dur_ms=60, max_dur_ms=200,
+                            bin_ms=10, min_bin_spikes=10,
+                            r_thresh=0.3, min_spikes=5):
+
+    spike_states = np.minimum(spike_nids // cell_per_unit, num_state_total - 1) + 1   # 1-indexed
+    threshold = rate_arr.mean() + thresh_factor * rate_arr.std()
+    bursts = slice_high_activity(rate=rate_arr, th=threshold,
+                                 min_len=min_burst_ms, len_sim=len(rate_arr))
+    rollouts = []
+    for t0, t1 in bursts:
+        if not (min_dur_ms <= t1 - t0 <= max_dur_ms): continue
+        in_burst = (spike_t_ms >= t0) & (spike_t_ms < t1)
+        if in_burst.sum() < min_spikes: continue
+
+        # decoded state per bin (centre of mass, rounded half-up)
+        bin_starts = np.arange(t0, t1, bin_ms)
+        decoded = np.full(len(bin_starts), -1)
+        for bb, tb in enumerate(bin_starts):
+            in_bin = (spike_t_ms >= tb) & (spike_t_ms < tb + bin_ms)
+            if in_bin.sum() >= min_bin_spikes:
+                decoded[bb] = int(np.floor(spike_states[in_bin].mean() + 0.5))
+        valid = np.where(decoded > 0)[0]
+        if len(valid) == 0: continue
+
+        start_state = decoded[valid[0]]
+        arrive_bins = valid[decoded[valid] == end_state]
+        if start_state not in start_states or len(arrive_bins) == 0: continue
+
+        r = np.corrcoef(spike_t_ms[in_burst], spike_states[in_burst])[0, 1]
+        if np.isnan(r) or r <= r_thresh: continue
+
+        rollouts.append(dict(t_start=t0, t_end=t1,
+                             t_arrive=bin_starts[arrive_bins[0]] + bin_ms,
+                             start_state=int(start_state), r=r))
+    return rollouts, len(bursts)
+
 def compute_transition_matrix(num_states, value_states, possible_actions, end_state=None, softmax_coeff=1):
     """
     Build a softmax-weighted Markov transition matrix from state value estimates.
@@ -297,6 +337,69 @@ def analyse_replay(spike_times, spiking_neurons, rate, len_sim=rest_time, spatia
         if verbose:
             print("No activity!")
         return [np.nan for _ in range(20)]
+
+def detect_forward_rollouts(spike_t_ms, spike_nids, rate_arr,
+                            start_states=(4, 5), end_state=8,
+                            thresh_factor=0.5, min_burst_ms=50,
+                            min_dur_ms=60, max_dur_ms=200,
+                            bin_ms=10, min_bin_spikes=10,
+                            r_thresh=0.3, min_spikes=5):
+    """
+    Detect forward roll-outs in one seed's on-site offline CA3 activity.
+
+    Candidate events are high-activity bursts, sliced from the population rate
+    exactly as in count_replay_directions (FigS5_Wu_replay.ipynb). A burst is a
+    forward roll-out if
+      1. its decoded state at onset is one of `start_states` (1-indexed),
+      2. it later reaches `end_state` (1-indexed),
+      3. the sweep runs forward (Pearson r between spike time and state > r_thresh), and
+      4. it lasts min_dur_ms-max_dur_ms (~100 ms).
+
+    The state is decoded per `bin_ms` bin as the centre of mass of the spiking
+    CA3 place cells' states (neuron ID // cell_per_unit), rounded to the nearest
+    state. Bins with fewer than `min_bin_spikes` spikes are not decoded.
+
+    Returns
+    -------
+    rollouts : list of dict, one per detected roll-out, with keys
+        't_start', 't_end'  : burst boundaries (ms)
+        't_arrive'          : end of the first bin decoded as end_state (ms)
+        'start_state'       : decoded state at onset (1-indexed)
+        'r'                 : time-state Pearson r
+    n_bursts : int, number of candidate bursts
+    """
+    spike_states = np.minimum(spike_nids // cell_per_unit, num_state_total - 1) + 1   # 1-indexed
+    threshold = rate_arr.mean() + thresh_factor * rate_arr.std()
+    bursts = slice_high_activity(rate=rate_arr, th=threshold,
+                                 min_len=min_burst_ms, len_sim=len(rate_arr))
+    rollouts = []
+    for t0, t1 in bursts:
+        if not (min_dur_ms <= t1 - t0 <= max_dur_ms): continue
+        in_burst = (spike_t_ms >= t0) & (spike_t_ms < t1)
+        if in_burst.sum() < min_spikes: continue
+
+        # decoded state per bin (centre of mass, rounded half-up)
+        bin_starts = np.arange(t0, t1, bin_ms)
+        decoded = np.full(len(bin_starts), -1)
+        for bb, tb in enumerate(bin_starts):
+            in_bin = (spike_t_ms >= tb) & (spike_t_ms < tb + bin_ms)
+            if in_bin.sum() >= min_bin_spikes:
+                decoded[bb] = int(np.floor(spike_states[in_bin].mean() + 0.5))
+        valid = np.where(decoded > 0)[0]
+        if len(valid) == 0: continue
+
+        start_state = decoded[valid[0]]
+        arrive_bins = valid[decoded[valid] == end_state]
+        if start_state not in start_states or len(arrive_bins) == 0: continue
+
+        r = np.corrcoef(spike_t_ms[in_burst], spike_states[in_burst])[0, 1]
+        if np.isnan(r) or r <= r_thresh: continue
+
+        rollouts.append(dict(t_start=t0, t_end=t1,
+                             t_arrive=bin_starts[arrive_bins[0]] + bin_ms,
+                             start_state=int(start_state), r=r))
+    return rollouts, len(bursts)
+
 
 # Adopted and revised from Ecker et al., 2022, ELife (https://github.com/KaliLab/ca3net).
 # Original: assigned 1-D place field centres on a linear track.

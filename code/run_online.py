@@ -41,6 +41,11 @@ Public entry points
     run_factorial_shock(trial_number, ...)
         Linear-shock-only; factorial (speed, MI) control simulation for the
         shock-cue feature, branching from a shared online-lap checkpoint.
+
+    run_factorial_reward(trial_number, ...)
+        Linear-reward counterpart: branches from the lap-5 checkpoint and runs
+        the five reward laps (6-10) under every (speed, MI) scaling of the
+        reward-cue feature.
 """
 
 import os, warnings, sys, copy
@@ -58,7 +63,7 @@ from global_variables import *
 from common_functions import init_weights, init_layervars, save_place_fields
 from common_functions import concat_spike_trains, generate_spike_byInput
 from common_functions import ET_update, plateau_update, BTSP_update, PS_update, feat_weight_update
-from common_functions import run_lap_prefix, run_lap_from_prefix, CHECKPOINT_FIELDS
+from common_functions import run_lap_prefix, run_lap_from_prefix, run_full_lap, CHECKPOINT_FIELDS
 
 def run_online(mode, simul_trial,save_lap, pause_state=[], seed=12345, verbose=False):
     """
@@ -362,7 +367,8 @@ def find_place_cells(mode, trial_number):
             save_place_fields(CA1_place_fields, pklf_name)
 
 def run_online_STDP(simul_trial, lap_increment=[500,500,500,500,200,200,200,200,200],
-                    _tau=20, _eta=1e-3, seed=12345, verbose=False):
+                    _tau=20, _eta=1e-3, seed=12345, verbose=False, folder_prefix="STDP",
+                    bin_ms=1, trial_ids=None, independent_seeds=False):
     """
     Simulate online STDP learning for the selected task environment.
 
@@ -376,6 +382,18 @@ def run_online_STDP(simul_trial, lap_increment=[500,500,500,500,200,200,200,200,
         Base random seed; each trial shifts it by trial*1e5, each lap by lap*1e6.
     verbose : bool, optional
         Print per-step firing rates and error signals (slow; for debugging only).
+    folder_prefix : str, optional
+        Output folder is results/linear_reward/<folder_prefix><trial>/ (default "STDP").
+    bin_ms : int, optional
+        Weight-update interval [ms]. 1 = original per-ms rule. >1 = binned rule as in
+        run_offline_STDPtau.stdp_binned: once per bin, a neuron with n spikes in the bin adds
+        n*eta to its trace and applies n x the traces to its synapses; traces decay by
+        (1 - 1/tau)**bin_ms per bin. Must divide dA_granularity (100 ms).
+    trial_ids : list of int, optional
+        Trials to run (default range(simul_trial)); lets seeds run in separate processes.
+    independent_seeds : bool, optional
+        If True, trial seed = seed + trial*1e5 from the *base* seed. The default (False) keeps the
+        original behaviour, where the base seed is overwritten by the previous trial's lap seeds.
     """
 
     # -----------------------------------------------------------------
@@ -391,16 +409,19 @@ def run_online_STDP(simul_trial, lap_increment=[500,500,500,500,200,200,200,200,
     dApre = _eta; tpre = _tau
 
     dA_granularity = 100
+    assert dA_granularity % bin_ms == 0
+    bin_decay = (1.0 - dt / tpre) ** bin_ms
+    base_seed = seed
 
-    for trial in range(simul_trial):
+    for trial in (range(simul_trial) if trial_ids is None else trial_ids):
         
         print("Running %dth simulation"%(trial+1))
-        foldername = "STDP"+str(trial)
+        foldername = folder_prefix+str(trial)
         os.makedirs(os.path.join(file_dir,foldername), exist_ok=True)
 
         # Derive a unique, reproducible seed for this trial so trials are
         # independent but fully deterministic given the base seed.
-        initial_seed = int(seed+trial*1e5)
+        initial_seed = int((base_seed if independent_seeds else seed)+trial*1e5)
         lap = 0
 
         # Initialize all three weight matrices and the random sparse connectivity masks.
@@ -487,17 +508,29 @@ def run_online_STDP(simul_trial, lap_increment=[500,500,500,500,200,200,200,200,
                             print("act. CA3: %.4f"%(np.average(CA3_FR)))
                             print("--")
 
-                    # --- CA3 STDP update (recurrent synapses) ---
-                    spiking_CA3 = spiking_neurons_CA3[np.where(spike_times_CA3==tt)[0]]
-                    ET_CA3[spiking_CA3] += dApre
+                    if bin_ms == 1:
+                        # --- CA3 STDP update (recurrent synapses) ---
+                        spiking_CA3 = spiking_neurons_CA3[np.where(spike_times_CA3==tt)[0]]
+                        ET_CA3[spiking_CA3] += dApre
 
-                    # Step 3: Apply STDP rule.
-                    w_CA3_CA3[spiking_CA3,:] += ET_CA3[None, :]
-                    w_CA3_CA3[:,spiking_CA3] += ET_CA3[:, None]
-                    w_CA3_CA3[~connectivity_CA3_CA3] = 0  # enforce sparse connectivity mask
+                        # Step 3: Apply STDP rule.
+                        w_CA3_CA3[spiking_CA3,:] += ET_CA3[None, :]
+                        w_CA3_CA3[:,spiking_CA3] += ET_CA3[:, None]
+                        w_CA3_CA3[~connectivity_CA3_CA3] = 0  # enforce sparse connectivity mask
 
-                    # --- Exponential decay of eligibility and plateau traces ---
-                    ET_CA3 -= ET_CA3 * (dt / tpre)
+                        # --- Exponential decay of eligibility and plateau traces ---
+                        ET_CA3 -= ET_CA3 * (dt / tpre)
+
+                    elif (tt + 1) % bin_ms == 0:
+                        # --- Binned CA3 STDP update over spikes in [tt-bin_ms+1, tt] ---
+                        in_bin = (spike_times_CA3 > tt - bin_ms) & (spike_times_CA3 <= tt)
+                        spiking_CA3, n_spk = np.unique(spiking_neurons_CA3[in_bin], return_counts=True)
+                        n_spk = n_spk.astype(float)
+                        ET_CA3[spiking_CA3] += n_spk * dApre
+                        w_CA3_CA3[spiking_CA3,:] += n_spk[:, None] * ET_CA3[None, :]
+                        w_CA3_CA3[:,spiking_CA3] += ET_CA3[:, None] * n_spk[None, :]
+                        w_CA3_CA3[~connectivity_CA3_CA3] = 0
+                        ET_CA3 *= bin_decay
 
                 current_position += actions[action_ID]
 
@@ -572,3 +605,214 @@ def run_factorial_shock(trial_number, data_root=os.path.join(data_path,"linear_s
 
             file_out = os.path.join(out_trial_dir, "lap_%d_speed_%g_MI_%g.npz" % (next_lap, target_speed, target_MI))
             np.savez_compressed(file_out, target_speed=target_speed, target_MI=target_MI, **result)
+
+# =============================================================================
+# Factorial (speed, MI) control simulation — linear reward
+# =============================================================================
+# Same 3 (speed) x 5 (MI) grid as the shock version, applied to the reward-cue
+# feature (feature 0) only; all other features keep neutral speed=1, MI=1.
+FACTORIAL_REWARD_SCENARIOS = list(FACTORIAL_SHOCK_SCENARIOS)
+
+
+def _load_reward_trial(trial, data_root, resume_lap):
+    """
+    Load what every (speed, MI) branch of one linear-reward trial shares.
+
+    Returns (state, missing, connectivity_CA3_CA3, connectivity_CA3_CA1,
+    initial_seed, CA3_place_fields).
+
+    * The structural connectivity masks are recovered from the checkpoint's
+      weights (w != 0): init_weights and every BTSP_update zero unconnected
+      entries, and connected weights stay strictly positive. This is used
+      instead of simulation_information.npz, whose stored masks do not match
+      the saved linear_reward weights.
+    * The linear_reward run saves only the weight matrices at the end of each
+      lap (lap 5 is not in `detailed_laps`), so any transient state missing
+      from the checkpoint (ET/PT traces, plateau flags/refractory counters,
+      instantaneous firing rates) is re-initialised with init_layervars.
+      These variables decay within ~1 s (tpre/tpost) and the animal restarts
+      at state 0, far from the reward, so the effect on the reward state is
+      negligible. The names of the re-initialised fields are returned in
+      `missing`.
+    """
+    from linear_reward_variables import num_CA3_neurons, num_CA1_neurons
+    from linear_reward_functions import load_PF_starts
+
+    foldername = "trial%d" % trial
+    checkpoint = np.load(os.path.join(data_root, foldername, "lap_%d.npz" % resume_lap))
+
+    ET_CA3, PT_CA3, flag_CA3, refr_CA3, FR_CA3 = init_layervars(num_CA3_neurons)
+    _, PT_CA1, flag_CA1, refr_CA1, FR_CA1 = init_layervars(num_CA1_neurons)
+    defaults = dict(ET_CA3=ET_CA3, PT_CA3=PT_CA3, plateau_flag_CA3=flag_CA3,
+                    plateau_refractory_CA3=refr_CA3, CA3_FR=FR_CA3,
+                    PT_CA1=PT_CA1, plateau_flag_CA1=flag_CA1,
+                    plateau_refractory_CA1=refr_CA1, CA1_FR=FR_CA1)
+    state, missing = {}, []
+    for k in CHECKPOINT_FIELDS:
+        if k in checkpoint.files:
+            state[k] = checkpoint[k]
+        else:
+            state[k] = defaults[k]; missing.append(k)
+
+    connectivity_CA3_CA3 = state["w_CA3_CA3"] != 0
+    connectivity_CA3_CA1 = state["w_CA3_CA1"] != 0
+
+    sim_info_file = os.path.join(data_root, foldername, "simulation_information.npz")
+    if os.path.exists(sim_info_file):
+        initial_seed = int(np.load(sim_info_file)["initial_seed"])
+    else:
+        initial_seed = int(12345 + trial*1e5)  # run_online default
+
+    CA3_place_fields = load_PF_starts(os.path.join(data_root, "PF_peak_data.pkl"))
+    return state, missing, connectivity_CA3_CA3, connectivity_CA3_CA1, initial_seed, CA3_place_fields
+
+
+def _limit_threads():
+    """One BLAS thread per worker process (the work is parallelised across processes)."""
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(1)
+    except ImportError:
+        pass
+
+
+def _factorial_reward_prefix(trial, data_root, out_root, resume_lap, first_lap, feat_idx):
+    """Simulate (once per trial) the part of `first_lap` before the reward cue turns on."""
+    _limit_threads()
+    out_trial_dir = os.path.join(out_root, "trial%d" % trial)
+    os.makedirs(out_trial_dir, exist_ok=True)
+    prefix_out = os.path.join(out_trial_dir, "lap_%d_prefix.npz" % first_lap)
+    if os.path.exists(prefix_out):
+        return trial, []
+    state, missing, conn33, conn31, initial_seed, CA3_place_fields = _load_reward_trial(trial, data_root, resume_lap)
+    prefix = run_lap_prefix(0, first_lap, initial_seed, state, conn33, conn31, CA3_place_fields, feat_idx)
+    tmp = prefix_out[:-4] + ".tmp.npz"
+    np.savez_compressed(tmp, **prefix)
+    os.replace(tmp, prefix_out)
+    return trial, missing
+
+
+def _factorial_reward_scenario(trial, target_speed, target_MI, data_root, out_root,
+                               resume_lap, laps, feat_idx, full_save_laps):
+    """
+    Run laps `laps` of one (trial, speed, MI) branch. The first lap is finished
+    from the shared prefix; later laps are simulated in full. Resumable: a
+    rolling checkpoint (checkpoint_speed_<s>_MI_<m>.npz) holds the state after
+    the last completed lap and is removed once the branch is finished.
+    """
+    _limit_threads()
+    from linear_reward_variables import num_features
+
+    out_trial_dir = os.path.join(out_root, "trial%d" % trial)
+    tag = "speed_%g_MI_%g" % (target_speed, target_MI)
+    ckpt_file = os.path.join(out_trial_dir, "checkpoint_%s.npz" % tag)
+    final_file = os.path.join(out_trial_dir, "lap_%d_%s.npz" % (laps[-1], tag))
+    if os.path.exists(final_file) and not os.path.exists(ckpt_file):
+        return trial, target_speed, target_MI  # already done
+
+    state, _, conn33, conn31, initial_seed, CA3_place_fields = _load_reward_trial(trial, data_root, resume_lap)
+    done_lap = resume_lap
+    if os.path.exists(ckpt_file):
+        ckpt = np.load(ckpt_file)
+        done_lap = int(ckpt["lap"])
+        state = {k: ckpt[k] for k in CHECKPOINT_FIELDS}
+
+    MI_vector = np.ones(num_features); MI_vector[feat_idx] = target_MI
+    feature_speed = np.ones(num_features); feature_speed[feat_idx] = target_speed
+
+    for lap in laps:
+        if lap <= done_lap:
+            continue
+        if lap == laps[0]:
+            prefix = np.load(os.path.join(out_trial_dir, "lap_%d_prefix.npz" % lap), allow_pickle=True)
+            result = run_lap_from_prefix(0, lap, prefix, conn33, conn31, CA3_place_fields,
+                                         MI_vector, feature_speed)
+        else:
+            result = run_full_lap(0, lap, initial_seed, state, conn33, conn31, CA3_place_fields,
+                                  MI_vector, feature_speed)
+        state = {k: result[k] for k in CHECKPOINT_FIELDS}
+
+        # Per-lap output: full state on `full_save_laps`, otherwise only the
+        # small arrays (keeps disk use at ~18 MB per branch instead of ~90 MB).
+        lap_file = os.path.join(out_trial_dir, "lap_%d_%s.npz" % (lap, tag))
+        if lap in full_save_laps:
+            np.savez_compressed(lap_file, target_speed=target_speed, target_MI=target_MI, **result)
+        else:
+            np.savez_compressed(lap_file, target_speed=target_speed, target_MI=target_MI,
+                                error_list=result["error_list"], PS_list=result["PS_list"],
+                                w_CA1_feat=result["w_CA1_feat"])
+
+        if lap != laps[-1]:
+            tmp = ckpt_file[:-4] + ".tmp.npz"
+            np.savez_compressed(tmp, lap=lap, **state)
+            os.replace(tmp, ckpt_file)
+
+    if os.path.exists(ckpt_file):
+        os.remove(ckpt_file)
+    return trial, target_speed, target_MI
+
+
+def run_factorial_reward(trial_number, data_root=os.path.join(data_path, "linear_reward"),
+                         out_root=os.path.join(data_path, "factorial_control_reward"),
+                         resume_lap=5, laps=range(6, 11), feat_idx=0,
+                         scenarios=FACTORIAL_REWARD_SCENARIOS, full_save_laps=None, n_jobs=1):
+    """
+    Factorial control simulation (linear reward): resume each trial's
+    `resume_lap` checkpoint (end of the exploration phase, before the reward
+    appears) and run `laps` (default 6-10, the reward phase with the reward
+    cue at 0-indexed state 3, i.e. state 4 on 1-indexed axes) under every
+    (speed, MI) scaling in `scenarios`, applied to the reward feature
+    (`feat_idx`) only.
+
+    Outputs (under out_root/trial<N>/):
+        lap_<first>_prefix.npz            shared pre-reward part of the first lap
+        lap_<k>_speed_<s>_MI_<m>.npz      per-lap results; full weights/state
+                                          only for laps in `full_save_laps`
+                                          (default: the last lap)
+
+    Parameters
+    ----------
+    trial_number : int or iterable of int
+        Number of trials (trial0..trial<N-1>), or an explicit list of trial indices.
+    n_jobs : int
+        Number of worker processes. Each (trial, scenario) branch is one job,
+        so up to trial_number * len(scenarios) jobs run concurrently.
+    """
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from linear_reward_variables import cue_lap, feature_unit_ID
+
+    laps = [int(l) for l in laps]
+    full_save_laps = [laps[-1]] if full_save_laps is None else [int(l) for l in full_save_laps]
+    trials = list(range(trial_number)) if np.isscalar(trial_number) else [int(t) for t in trial_number]
+
+    # All simulated laps must share the same reward schedule.
+    phase = [cc for cc in range(len(cue_lap)) if laps[0] in cue_lap[cc]]
+    assert phase and all(l in cue_lap[phase[0]] for l in laps), \
+        "laps %s must all lie in one reward phase of cue_lap" % laps
+    assert laps[0] == resume_lap + 1, "laps must start right after resume_lap"
+    print("Reward cue at 0-indexed state(s) %s during laps %s"
+          % (feature_unit_ID[phase[0]][feat_idx], laps))
+
+    prefix_jobs = [(t, data_root, out_root, resume_lap, laps[0], feat_idx) for t in trials]
+    scen_jobs = [(t, sp, mi, data_root, out_root, resume_lap, laps, feat_idx, full_save_laps)
+                 for t in trials for sp, mi in scenarios]
+
+    def _run(fn, jobs, desc):
+        out = []
+        if n_jobs <= 1:
+            for j in tqdm(jobs, desc=desc):
+                out.append(fn(*j))
+        else:
+            with ProcessPoolExecutor(max_workers=min(n_jobs, len(jobs)),
+                                     mp_context=mp.get_context("fork")) as ex:
+                futs = [ex.submit(fn, *j) for j in jobs]
+                for f in tqdm(as_completed(futs), total=len(futs), desc=desc):
+                    out.append(f.result())
+        return out
+
+    for trial, missing in _run(_factorial_reward_prefix, prefix_jobs, "shared lap-%d prefix" % laps[0]):
+        if missing:
+            print("trial%d: lap_%d.npz has no %s; re-initialised with init_layervars"
+                  % (trial, resume_lap, ", ".join(missing)))
+    _run(_factorial_reward_scenario, scen_jobs, "(trial, speed, MI) branches")
